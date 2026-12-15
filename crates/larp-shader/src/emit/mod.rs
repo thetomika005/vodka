@@ -118,6 +118,7 @@ mod interphigh;
 mod lower;
 mod made;
 mod meshexact;
+mod mesh_vs;
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
@@ -142,7 +143,7 @@ pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
-    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
+    MESH_OUT_BASE, MESH_OUT_SPACE, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
     SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
@@ -610,6 +611,71 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+/// Sizes and per-group limits for compute-emulated mesh output buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_dwords: u32,
+    pub primitive_dwords: u32,
+}
+
+impl MeshLayout {
+    pub fn bytes(&self, groups: u32) -> [u64; 3] {
+        let groups = u64::from(groups);
+        [
+            groups * u64::from(self.max_vertices) * u64::from(self.vertex_dwords) * 4,
+            groups * u64::from(self.max_primitives) * 12,
+            groups * u64::from(self.max_primitives) * u64::from(self.primitive_dwords) * 4,
+        ]
+    }
+}
+
+/// Compute shader and synthetic vertex shader used to emulate one mesh program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFallback {
+    pub compute: HostShader,
+    pub vertex: HostShader,
+    pub expanded: bool,
+    pub layout: MeshLayout,
+}
+
+/// Translate a console mesh program to compute output buffers plus a vertex shader.
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
+    let c = Container::parse(container)?;
+    c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = translated_program(&c)?;
+    let crate::native::StageIo::Ms(mesh) = &native.io else {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a container without a mesh program" });
+    };
+    let outputs = match c.part(FourCC::OSG1) { Some(p) => signature(p.data)?, None => Vec::new() };
+    let mut prims = match c.part(FourCC::PSG1) { Some(p) => signature(p.data)?, None => Vec::new() };
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+    for e in &mut prims { e.interp = 1; }
+    let mut compute = lower::with_mesh_as_compute(|| translate(container))?;
+    compute.root_uavs.extend(MESH_OUT_BASE..MESH_OUT_BASE + 3);
+    let layout = MeshLayout {
+        threads: mesh.threads,
+        max_vertices: mesh.max_vertices,
+        max_primitives: mesh.max_primitives,
+        vertex_dwords: 4 * outputs.len() as u32,
+        primitive_dwords: 4 * prims.len() as u32,
+    };
+    let vertex = HostShader {
+        stage: HwStage::Vs,
+        dxil: mesh_vs::vertex_shader(&outputs, &prims, layout.vertex_dwords, layout.primitive_dwords),
+        user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(),
+        root_cbvs: Vec::new(), root_srvs: if prims.is_empty() { vec![MESH_OUT_BASE] } else { (MESH_OUT_BASE..MESH_OUT_BASE + 3).collect() }, root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0,
+        lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(), promoted_srvs: Vec::new(), promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0, promoted_samplers: Vec::new(), promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0, packed_shifts: false,
+    };
+    Ok(MeshFallback { compute, vertex, expanded: !prims.is_empty(), layout })
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -1888,12 +1954,13 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        mesh_as_compute: lower::mesh_as_compute(),
     };
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
-        stage: native.stage,
+        stage: if lower::mesh_as_compute() { HwStage::Cs } else { native.stage },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l

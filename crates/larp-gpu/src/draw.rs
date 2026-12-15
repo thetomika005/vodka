@@ -5772,6 +5772,12 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    // The mesh fallback binds these reserved raw views from
+                    // its list-owned output allocation after the ordinary
+                    // title roots have been applied.
+                    if (larp_shader::emit::MESH_OUT_BASE..larp_shader::emit::MESH_OUT_BASE + 3).contains(&slot) {
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -5917,6 +5923,11 @@ impl State {
                 });
             }
             for &(slot, param) in &stage.root_uavs {
+                // Emulated mesh output UAVs are set from the dispatch's
+                // list-owned scratch allocation, not title root state.
+                if (larp_shader::emit::MESH_OUT_BASE..larp_shader::emit::MESH_OUT_BASE + 3).contains(&slot) {
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -7467,7 +7478,15 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, true).is_some();
+        let p = Self::direct_pipeline(self.pipeline as This, true);
+        let emulated = p.is_some_and(|p| p.mesh_emulation.is_some());
+        let ran = match p {
+            Some(p) if emulated => {
+                self.dispatch_emulated_mesh(list, p, p.mesh_emulation.as_deref().unwrap(), x)
+            }
+            Some(_) => self.prepare_for(list, true).is_some(),
+            None => false,
+        };
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7481,15 +7500,17 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
-            // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if !emulated {
+                // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            if emulated { inc_drawn(); } else { inc_dispatched(); }
         }
         self.queried(list, ran);
         if !ran {
@@ -7497,6 +7518,170 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Runs mesh-as-compute into the list's reusable UAV region, then binds
+    /// the generated vertex pipeline and issues the equivalent triangle draw.
+    fn dispatch_emulated_mesh(
+        &mut self,
+        list: &HostList,
+        graphics: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        groups: u32,
+    ) -> bool {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+        if groups == 0 {
+            return true;
+        }
+        let Some(outputs) = list.mesh_output_buffers(&emu.layout, groups) else {
+            once!(groups, "mesh fallback: no output scratch buffer");
+            return false;
+        };
+        let index_count = groups
+            .checked_mul(emu.layout.max_primitives)
+            .and_then(|n| n.checked_mul(3));
+        let Some(index_count) = index_count else {
+            once!(groups, "mesh fallback: output draw count overflow");
+            return false;
+        };
+        if index_count == 0 {
+            return true;
+        }
+
+        // The scratch buffer is in COMMON after each emulated draw. Transition
+        // it once for the compute write, then expose the same bytes to the VS
+        // and, for the indexed path, the input assembler.
+        // SAFETY: this resource is private to the command list's mesh scratch;
+        // recorded uses are serialized in command-list order.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &outputs.resource,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        if !self.bind(list, &emu.compute, true) {
+            // SAFETY: the compute bind failed before dispatch, so the buffer
+            // has no pending UAV writes.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &outputs.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            return false;
+        }
+        for stage in &emu.compute.stages {
+            for &(slot, param) in &stage.root_uavs {
+                let address = match slot.checked_sub(larp_shader::emit::MESH_OUT_BASE) {
+                    Some(0) => Some(outputs.vertices),
+                    Some(1) => Some(outputs.indices),
+                    Some(2) => Some(outputs.primitives),
+                    _ => None,
+                };
+                if let Some(address) = address {
+                    // SAFETY: the compute root signature declares these three
+                    // reserved registers as raw root UAV descriptors.
+                    unsafe { list.list.SetComputeRootUnorderedAccessView(param, address) };
+                }
+            }
+        }
+        list.note_gpu_work();
+        // SAFETY: an open list with the compute PSO, root signature and stage
+        // bindings set. One compute group is one console mesh group.
+        unsafe { list.list.Dispatch(groups, 1, 1) };
+        let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | if emu.expanded { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDEX_BUFFER };
+        // SAFETY: the dispatch writes the whole output allocation before the
+        // graphics stages consume it.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &outputs.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                read_state,
+            )]);
+        }
+        if !self.prepare_with(
+            list,
+            graphics,
+            false,
+            #[cfg(feature = "diagnostics")]
+            PrepPath::Direct,
+        ) {
+            // SAFETY: the vertex/pixel draw was not recorded; restore the
+            // allocation's resting state for any following list work.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &outputs.resource,
+                    read_state,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            return false;
+        }
+        for stage in &graphics.stages {
+            for &(slot, param) in &stage.root_srvs {
+                let address = match slot.checked_sub(larp_shader::emit::MESH_OUT_BASE) {
+                    Some(0) => Some(outputs.vertices),
+                    Some(1) => Some(outputs.indices),
+                    Some(2) => Some(outputs.primitives),
+                    _ => None,
+                };
+                if let Some(address) = address {
+                    // SAFETY: the graphics root signature declares these
+                    // reserved registers as raw root SRV descriptors.
+                    unsafe { list.list.SetGraphicsRootShaderResourceView(param, address) };
+                }
+            }
+        }
+        // Native mesh pipelines have no IA topology. The emulated path turns
+        // their output into a triangle-list draw explicitly.
+        // SAFETY: an open graphics list with a valid pipeline and targets.
+        unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+        if emu.expanded {
+            // Per-primitive outputs are read by SV_VertexID and the three
+            // corners of each primitive are expanded by the generated VS.
+            // SAFETY: the shader reads only the just-written scratch ranges.
+            unsafe { list.list.DrawInstanced(index_count, 1, 0, 0) };
+        } else {
+            let Ok(size) = u32::try_from(outputs.index_bytes) else {
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &outputs.resource,
+                        read_state,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+                return false;
+            };
+            let view = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: outputs.indices,
+                SizeInBytes: size,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            };
+            // SAFETY: the index view addresses this list's written UAV range,
+            // now transitioned to INDEX_BUFFER.
+            unsafe {
+                list.list.IASetIndexBuffer(Some(&view));
+                list.list.DrawIndexedInstanced(index_count, 1, 0, 0, 0);
+            }
+        }
+        list.note_gpu_work();
+        // SAFETY: after the draw no work in this dispatch reads this region;
+        // restore COMMON before the next allocation reuses the buffer.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &outputs.resource,
+                read_state,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        true
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

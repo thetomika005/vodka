@@ -64,6 +64,12 @@ pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) integer buffer format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// First reserved root-view register for the synthetic mesh output buffers.
+/// The title root table uses low slots; 240..242 stay clear and let the
+/// existing root-descriptor binder address fallback buffers by GPU VA.
+pub const MESH_OUT_BASE: u8 = 240;
+/// Register space used by the synthetic vertex/compute mesh fallback.
+pub const MESH_OUT_SPACE: u32 = ROOT_CBV_SPACE;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
@@ -382,6 +388,10 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// Emit a mesh program as compute, storing its outputs to raw UAVs.
+    pub mesh_as_compute: bool,
+    mesh_out: [Option<V>; 3],
+    mesh_in: [Option<V>; 3],
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -492,6 +502,9 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_as_compute: false,
+            mesh_out: [None; 3],
+            mesh_in: [None; 3],
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -840,6 +853,40 @@ impl Shader {
         h
     }
 
+    /// Handle of a synthetic mesh-output UAV (`u<base + register>`, root space).
+    pub fn mesh_out_handle(&mut self, register: u8) -> V {
+        if let Some(h) = self.mesh_out[usize::from(register)] {
+            return h;
+        }
+        let r = self.m.i32(u32::from(MESH_OUT_BASE + register));
+        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_out[usize::from(register)] = Some(h);
+        h
+    }
+
+    /// Handle of a synthetic mesh-output SRV (`t<base + register>`, root space).
+    pub fn mesh_in_handle(&mut self, register: u8) -> V {
+        if let Some(h) = self.mesh_in[usize::from(register)] {
+            return h;
+        }
+        let r = self.m.i32(u32::from(MESH_OUT_BASE + register));
+        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_in[usize::from(register)] = Some(h);
+        h
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -1077,6 +1124,12 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        // The compute form has no mesh signature; keep mesh metadata during lowering only.
+        if self.mesh_as_compute {
+            self.mesh = None;
+            self.outputs.clear();
+            self.prims.clear();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1091,6 +1144,7 @@ impl Shader {
             || !self.table_samplers.is_empty()
             || !self.table_uavs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.mesh_out.iter().any(Option::is_some)
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1235,7 +1289,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() || self.mesh_out.iter().any(Option::is_some) {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
@@ -1319,6 +1373,32 @@ impl Shader {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        dxil_kind: 11,
+                    });
+                }
+                for reg in 0..3u32 {
+                    if self.mesh_out[reg as usize].is_none() {
+                        continue;
+                    }
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, MESH_OUT_SPACE)),
+                        Some(i32c(&mut self, MESH_OUT_BASE as u32 + reg)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 7,
+                        space: MESH_OUT_SPACE,
+                        register: MESH_OUT_BASE as u32 + reg,
                         dxil_kind: 11,
                     });
                 }

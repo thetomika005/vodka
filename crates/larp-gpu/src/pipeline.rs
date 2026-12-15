@@ -197,6 +197,10 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Software mesh compute/vertex pair for adapters without native mesh
+    /// shaders. Kept beside the native translation so the pipeline builder
+    /// can select the appropriate path for this device.
+    pub(crate) mesh_fallback: Option<larp_shader::emit::MeshFallback>,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -233,6 +237,45 @@ impl Translated {
 }
 
 impl Shader {
+    /// A generated stage paired with a console shader (mesh emulation).
+    /// Its DXIL and binding metadata are already translated; keeping it in
+    /// the ordinary Shader/Translated shape lets the regular root binder
+    /// build the stage's descriptor plan.
+    pub(crate) fn synthetic(
+        stage: &'static str,
+        host: larp_shader::emit::HostShader,
+        source: Option<&Translated>,
+        threads: Option<[u32; 3]>,
+    ) -> Arc<Self> {
+        let hash = blake3::hash(&host.dxil).to_hex().to_string()[..16].to_owned();
+        let mut translated = Translated {
+            host,
+            mesh_fallback: None,
+            used: source.map_or_else(Vec::new, |s| s.used.clone()),
+            stores: source.is_some_and(|s| s.stores),
+            stores_by_address: source.is_some_and(|s| s.stores_by_address),
+            stores_images: source.is_some_and(|s| s.stores_images),
+            threads: threads.or_else(|| source.and_then(|s| s.threads)),
+            replaced: false,
+            dxil: Mutex::new(None),
+            plan: OnceLock::new(),
+        };
+        translated.store_dxil();
+        let translated_cell = OnceLock::new();
+        let _ = translated_cell.set(Some(translated));
+        Arc::new(Self {
+            stage,
+            hash,
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            compile_started: Default::default(),
+            translated: translated_cell,
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -668,6 +711,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        mesh_fallback: None,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -778,7 +822,7 @@ fn untranslated(
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let stage = stage.or_else(|| crate::shader_replace::stage_name(native.stage))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, None))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -809,11 +853,34 @@ fn translate(
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    Ok(native_half(host, programs))
+    // Keep an emulated variant with the native mesh translation. It is only
+    // needed on adapters without the D3D12 mesh-shader tier; generating it
+    // here lets the pipeline builder make that choice without reparsing the
+    // title container on every pipeline request.
+    let mesh_fallback = if !quad_masked
+        && !unpromoted
+        && crate::host::host().is_some_and(|h| !h.mesh_shaders())
+        && programs.iter().any(|p| p.stage == larp_shader::HwStage::Ms)
+    {
+        match larp_shader::emit::translate_mesh_as_compute(container) {
+            Ok(fallback) => Some(fallback),
+            Err(error) => {
+                tracing::warn!(%error, "mesh shader has no software fallback");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(native_half(host, programs, mesh_fallback))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+fn native_half(
+    host: larp_shader::emit::HostShader,
+    programs: Vec<larp_shader::NativeProgram>,
+    mesh_fallback: Option<larp_shader::emit::MeshFallback>,
+) -> Translated {
     use larp_shader::HwStage;
     let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
         (true, true, true)
@@ -843,7 +910,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, mesh_fallback, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1609,7 +1676,7 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), mesh_fallback: None, used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -1638,7 +1705,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), mesh_fallback: None, used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());

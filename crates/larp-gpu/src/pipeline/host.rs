@@ -906,6 +906,16 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Generated compute pipeline and scratch layout used when a mesh
+    /// dispatch is emulated on hardware without native mesh shaders.
+    pub(crate) mesh_emulation: Option<Box<EmulatedMeshPipeline>>,
+}
+
+pub(crate) struct EmulatedMeshPipeline {
+    pub(crate) compute: Box<HostPipeline>,
+    pub(crate) layout: larp_shader::emit::MeshLayout,
+    /// Per-primitive outputs require an unindexed 3-vertices-per-primitive draw.
+    pub(crate) expanded: bool,
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
@@ -949,6 +959,42 @@ impl HostPipeline {
         Self::build(shaders, g, quad, false, lean)
     }
 
+    /// Builds the two ordinary host pipelines used by software mesh
+    /// emulation: mesh-as-compute plus a generated vertex shader and the
+    /// title's pixel stage. The returned graphics pipeline keeps the compute
+    /// half and output layout for the dispatch path.
+    fn build_emulated_mesh(
+        shaders: &[Arc<Shader>],
+        mesh: &Arc<Shader>,
+        pixel: Option<&Arc<Shader>>,
+        g: Option<&GraphicsState>,
+        quad: bool,
+    ) -> Option<HostPipeline> {
+        let source = mesh.translated()?;
+        let fallback = source.mesh_fallback.clone().or_else(|| {
+            larp_shader::emit::translate_mesh_as_compute(&mesh.container).ok()
+        })?;
+        let cs = Shader::synthetic(
+            "compute",
+            fallback.compute.clone(),
+            Some(source),
+            Some([fallback.layout.threads, 1, 1]),
+        );
+        let vs = Shader::synthetic("vertex", fallback.vertex.clone(), None, None);
+        let compute = Box::new(Self::build(&[cs], None, false, false, false)?);
+        let mut graphics_stages = vec![vs];
+        graphics_stages.extend(pixel.cloned());
+        let mut graphics = Self::build(&graphics_stages, g, quad, false, false)?;
+        graphics.mesh = true;
+        graphics.name = format!("{shaders:?} (mesh emulated)").into();
+        graphics.mesh_emulation = Some(Box::new(EmulatedMeshPipeline {
+            compute,
+            layout: fallback.layout,
+            expanded: fallback.expanded,
+        }));
+        Some(graphics)
+    }
+
     /// With `fallback`, replaced stages run their translation instead; with
     /// `lean`, every stage including a quad mask variant runs its translation with
     /// nothing promoted.
@@ -979,6 +1025,12 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        if let Some(ms) = mesh
+            && !host()?.mesh_shaders()
+        {
+            return Self::build_emulated_mesh(shaders, ms, find("pixel"), g, quad)
+                .or_else(|| refuse("mesh shader emulation pipeline could not be built", shaders));
+        }
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
@@ -1170,7 +1222,8 @@ impl HostPipeline {
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
+                            || crate::rt::is_positions_slot(slot)
+                            || (larp_shader::emit::MESH_OUT_BASE..larp_shader::emit::MESH_OUT_BASE + 3).contains(&slot))
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
@@ -1643,6 +1696,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                mesh_emulation: None,
             });
         }
         let Some(g) = g else {
@@ -1710,6 +1764,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                mesh_emulation: None,
             });
         }
 
@@ -1863,6 +1918,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            mesh_emulation: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
