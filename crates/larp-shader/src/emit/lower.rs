@@ -17843,6 +17843,7 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let mesh_as_compute = self.s.mesh_as_compute;
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -17860,7 +17861,7 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            if self.s.mesh_as_compute {
+            if mesh_as_compute {
                 let out = if primitive { MESH_PRIMITIVES } else { MESH_VERTICES };
                 let slot = self.mesh_thread();
                 self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);

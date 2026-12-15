@@ -646,7 +646,7 @@ pub struct MeshFallback {
 /// Translate a console mesh program to compute output buffers plus a vertex shader.
 pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
     let c = Container::parse(container)?;
-    c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).ok_or(ShaderError::Malformed("no DXIL part"))?;
+    c.part(FourCC::DXIL).ok_or(ShaderError::Malformed("no DXIL part"))?;
     let native = translated_program(&c)?;
     let crate::native::StageIo::Ms(mesh) = &native.io else {
         return Err(ShaderError::Unsupported { offset: 0, what: "a container without a mesh program" });
