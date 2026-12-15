@@ -6,6 +6,14 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
+## Vega 64 fork goal
+
+This personal fork aims to run VODKA on an AMD Radeon Vega 64 by adding software mesh-shader emulation. The Vega 64 does not expose the native D3D12 mesh-shader support that VODKA currently expects, so the intended fallback is to translate supported mesh workloads into compute and vertex draw work. The approach is inspired by the [RX 580 Victory releases](https://github.com/bymsec/victory-rx580/releases).
+
+The emulation path is still a development goal in this fork, not a supported or verified feature. The target is a stable game launch and smoother frame pacing on this PC; there is no FPS promise until the port is built and measured on the Vega 64. GPUs without native mesh shaders can still show missing objects until the fallback is implemented.
+
+For testing, keep the game's files and existing saves in the supplied game folder. Point `LARP_DATA_DIR` at its existing `data` directory and `LARP_CACHE_DIR` at its existing `cache` directory so VODKA reuses those files instead of creating a separate profile.
+
 ## Community & support
 
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
