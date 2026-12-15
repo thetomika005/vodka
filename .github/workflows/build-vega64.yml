@@ -1,5 +1,8 @@
 name: Build Vega 64 fork
 on:
+  push:
+    branches:
+      - vega64-mesh-emulation
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,3 +40,4 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
+
