@@ -1,0 +1,39 @@
+name: Build Vega 64 fork
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vega64-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Show build tools
+        run: |
+          rustc --version
+          cargo --version
+          Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+      - name: Build portable Windows package
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-vega64-windows
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
